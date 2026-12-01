@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from xml.etree import ElementTree
@@ -11,9 +12,8 @@ from bs4 import BeautifulSoup
 VIETCOMBANK_API_URL = (
     "https://portal.vietcombank.com.vn/Usercontrols/TVPortal.TyGia/pXML.aspx?b=68"
 )
-VIETCOMBANK_PAGE_URL = (
-    "https://portal.vietcombank.com.vn/Usercontrols/TVPortal.TyGia/exrate.aspx"
-)
+# Trang tỷ giá hiện tại: bảng được JS điền từ JSON nhúng trong <input id="currentDataExchange">
+VIETCOMBANK_PAGE_URL = "https://www.vietcombank.com.vn/vi-VN/KHCN/Cong-cu-tien-ich/Ty-gia"
 
 
 class ExchangeRateError(RuntimeError):
@@ -49,21 +49,27 @@ def fetch_vietcombank_scraping(
     currency: str = "USD",
     timeout: float = 15,
 ) -> tuple[Decimal, str, str]:
-    response = requests.get(VIETCOMBANK_PAGE_URL, timeout=timeout)
+    response = requests.get(
+        VIETCOMBANK_PAGE_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=timeout
+    )
     response.raise_for_status()
     soup = BeautifulSoup(response.text, "html.parser")
 
-    for row in soup.select("table tr"):
-        cells = [cell.get_text(" ", strip=True) for cell in row.find_all(["td", "th"])]
-        if cells and currency.upper() in " ".join(cells).upper():
-            numeric_values = []
-            for cell in cells:
-                normalized = cell.replace(",", "").strip()
-                if normalized.replace(".", "", 1).isdigit():
-                    numeric_values.append(Decimal(normalized))
-            if numeric_values:
-                rate = numeric_values[-2] if len(numeric_values) >= 2 else numeric_values[-1]
-                return rate, "WEB_SCRAPING", datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    data_input = soup.select_one("input#currentDataExchange")
+    if data_input is None or not data_input.get("value"):
+        raise ExchangeRateError("input#currentDataExchange was not found in Vietcombank web page")
+    payload = json.loads(data_input["value"])
+
+    for item in payload.get("Data", []):
+        if item.get("currencyCode", "").upper() == currency.upper():
+            raw_transfer = item.get("transfer")
+            raw_rate = raw_transfer if raw_transfer not in (None, "", "-") else item.get("sell")
+            try:
+                rate = Decimal(str(raw_rate).replace(",", "").strip())
+            except InvalidOperation as error:
+                raise ExchangeRateError(f"Invalid scraped exchange rate: {raw_rate}") from error
+            published_at = payload.get("UpdatedDate") or datetime.now().isoformat(timespec="seconds")
+            return rate, "WEB_SCRAPING", published_at
 
     raise ExchangeRateError(f"{currency} was not found in Vietcombank web page")
 

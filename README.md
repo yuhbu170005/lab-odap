@@ -39,3 +39,25 @@ $env:MAX_DELAY_SECONDS="5"
 $env:LOOP="false"
 python kafka\producer.py
 ```
+
+## Cau 2, 3 - PySpark Structured Streaming + HDFS
+
+Chi tiet thiet ke xem `guide.md`. Yeu cau: Java 17, `pyspark` (dung ban trong
+`requirements.txt`), HDFS chay trong Docker voi namenode mo cong `9000`, datanode
+mo cong `9864`, `9866` va `hostname: datanode`; file `hosts` cua Windows co
+`127.0.0.1 namenode` va `127.0.0.1 datanode`.
+
+| File | Vai tro |
+| --- | --- |
+| `spark_jobs/common.py` | SparkSession + duong dan HDFS dung chung |
+| `spark_jobs/fetch_exchange_rate.py` | Batch 1 lan/ngay: ty gia USD/VND (API, loi thi Web Scraping) -> `/credit_card/exchange_rate` |
+| `spark_jobs/streaming_job.py` | Kafka -> loc fraud, doi dd/MM/yyyy + HH:mm:ss, quy doi VND -> `/credit_card/transactions`, `/credit_card/rejected` |
+| `spark_jobs/daily_report.py` | Batch cuoi ngay: tong VND + so giao dich theo merchant x ngay/thang/nam -> `/credit_card/reports/merchant_{daily,monthly,yearly}` |
+
+```powershell
+python spark_jobs\fetch_exchange_rate.py   # chay truoc 1 lan
+python spark_jobs\streaming_job.py         # terminal 1, chay lien tuc
+python kafka\producer.py                   # terminal 2
+python spark_jobs\daily_report.py          # khi da co du lieu
+docker exec namenode hdfs dfs -ls -R /credit_card
+```
