@@ -10,8 +10,6 @@ from pathlib import Path
 from kafka import KafkaProducer
 from kafka.errors import KafkaError
 
-from exchange_rate import ExchangeRateError, VietcombankExchangeRate, convert_usd_to_vnd
-
 
 def env_float(name: str, default: float) -> float:
     value = float(os.getenv(name, str(default)))
@@ -54,7 +52,6 @@ signal.signal(signal.SIGTERM, stop)
 
 def send_rows(producer: KafkaProducer) -> int:
     sent = 0
-    exchange_rate = VietcombankExchangeRate()
 
     with CSV_PATH.open("r", encoding="utf-8-sig", newline="") as csv_file:
         reader = csv.DictReader(csv_file)
@@ -65,17 +62,7 @@ def send_rows(producer: KafkaProducer) -> int:
             if not running:
                 break
 
-            try:
-                rate, rate_source, published_at = exchange_rate.get_usd_vnd()
-                amount_vnd = convert_usd_to_vnd(row.get("Amount", "0"), rate)
-                row["Exchange_Rate_USD_VND"] = str(rate)
-                row["Amount_VND"] = str(amount_vnd)
-                row["Exchange_Rate_Source"] = rate_source
-                row["Exchange_Rate_Date"] = published_at
-            except (ExchangeRateError, ValueError) as error:
-                print(f"Failed to convert row {row_number}: {error}", file=sys.stderr)
-                raise
-
+            # Gửi nguyên dòng CSV (dữ liệu thô của máy POS); quy đổi VND do Spark làm.
             future = producer.send(
                 TOPIC,
                 key=str(row.get("Card", "")).encode("utf-8"),

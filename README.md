@@ -23,17 +23,10 @@ kafka-topics.bat --bootstrap-server localhost:9092 --create --topic credit-card-
 python kafka\producer.py
 ```
 
-### Lay ty gia USD sang VND
-
-Producer co the lay ty gia Vietcombank va them hai thong tin vao moi giao dich:
-
-- `Exchange_Rate_USD_VND`: ty gia Transfer.
-- `Amount_VND`: so tien da quy doi sang VND.
-- `Exchange_Rate_Source`: `API` hoac `WEB_SCRAPING`.
-- `Exchange_Rate_Date`: thoi gian ty gia duoc cong bo.
-
-Ung dung uu tien XML API Vietcombank. Khi API loi, ung dung tu dong fallback
-toi trang ty gia bang BeautifulSoup.
+Producer chi gui du lieu tho (15 cot cua CSV), dung vai tro may POS.
+Ty gia USD/VND duoc tach thanh job rieng `spark_jobs/fetch_exchange_rate.py`
+(tai su dung `kafka/exchange_rate.py`: uu tien API Vietcombank, loi thi fallback
+Web Scraping), Spark Streaming doc ty gia moi nhat tu HDFS de quy doi VND.
 
 Co the tuy chinh:
 
