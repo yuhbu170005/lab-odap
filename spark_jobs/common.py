@@ -5,13 +5,12 @@ import sys
 import pyspark
 from pyspark.sql import SparkSession
 
-# Dùng đúng python của venv cho cả driver và worker (tránh lỗi "Python worker failed to connect")
+# Dùng đúng python của venv cho cả driver và worker
 os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
 os.environ.setdefault("PYSPARK_DRIVER_PYTHON", sys.executable)
 # HDFS trong Docker chạy bằng user root
 os.environ.setdefault("HADOOP_USER_NAME", "root")
 
-# Package Kafka phải trùng CHÍNH XÁC phiên bản pyspark đã cài (Spark 4.x dùng Scala 2.13)
 SPARK_VERSION = pyspark.__version__
 KAFKA_PACKAGE = f"org.apache.spark:spark-sql-kafka-0-10_2.13:{SPARK_VERSION}"
 
@@ -32,8 +31,10 @@ def build_spark(app_name: str, with_kafka: bool = False) -> SparkSession:
         SparkSession.builder.appName(app_name)
         .master("local[*]")
         .config("spark.hadoop.fs.defaultFS", HDFS_URL)
-        # client kết nối datanode bằng hostname (đã map trong file hosts), không dùng IP nội bộ Docker
+        # client kết nối datanode bằng hostname (đã map trong file hosts)
         .config("spark.hadoop.dfs.client.use.datanode.hostname", "true")
+        # cụm chỉ có 1 datanode: replication mặc định 3 sẽ làm mọi file bị under-replicated
+        .config("spark.hadoop.dfs.replication", "1")
         .config("spark.sql.session.timeZone", "Asia/Ho_Chi_Minh")
         .config("spark.sql.shuffle.partitions", "4")
         # Spark 4 bật ANSI mặc định: dữ liệu bẩn sẽ làm job crash. Tắt để giá trị lỗi thành NULL, rồi tự lọc.

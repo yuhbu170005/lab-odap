@@ -94,6 +94,7 @@ producer = KafkaProducer(
     key_serializer=lambda key: key,
     acks="all",
     retries=5,
+    enable_idempotence=True,  # retry do mất phản hồi mạng không tạo bản ghi trùng trong Kafka
 )
 
 try:

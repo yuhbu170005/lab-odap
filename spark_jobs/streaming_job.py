@@ -1,7 +1,7 @@
 """Spark Structured Streaming: Kafka -> lọc / biến đổi / tính VND -> HDFS (CSV).
 
 - Giao dịch hợp lệ  -> HDFS /credit_card/transactions/
-- Fraud / lỗi parse -> HDFS /credit_card/rejected/   (không quy đổi VND, chỉ lưu để phân tích fraud)
+- Fraud / Errors? / lỗi parse -> HDFS /credit_card/rejected/  (không quy đổi VND, chỉ lưu để phân tích fraud)
 """
 import time
 
@@ -15,6 +15,8 @@ FIELDS = ["User", "Card", "Year", "Month", "Day", "Time", "Amount", "Use Chip",
           "Merchant Name", "Merchant City", "Merchant State", "Zip", "MCC",
           "Errors?", "Is Fraud?"]
 SCHEMA = T.StructType([T.StructField(f, T.StringType()) for f in FIELDS])
+# Trường bắt buộc phải có giá trị (ngày/giờ/số tiền đã được kiểm tra qua kết quả parse)
+REQUIRED_COLS = ["User", "Card", "Merchant_Name", "Merchant_City", "MCC"]
 
 
 class RateCache:
@@ -81,14 +83,19 @@ def transform(parsed: DataFrame) -> DataFrame:
 def split_batch(batch: DataFrame, rate) -> tuple[DataFrame, DataFrame]:
     """Tách 1 micro-batch thành (valid có gắn tỷ giá, rejected có lý do)."""
     is_fraud = F.upper(F.coalesce(F.col("Is_Fraud"), F.lit(""))) == "YES"
+    is_error = F.trim(F.col("Errors")) != ""  # Insufficient Balance, Bad PIN... = giao dịch bị từ chối
     is_invalid = (F.col("Transaction_Date").isNull() | F.col("Transaction_Time").isNull()
                   | F.col("Amount_USD").isNull())
+    for c in REQUIRED_COLS:  # trống hoặc chỉ có khoảng trắng -> INVALID
+        is_invalid = is_invalid | (F.coalesce(F.trim(F.col(c)), F.lit("")) == "")
+    is_rejected = is_fraud | is_error | is_invalid
 
-    rejected = (batch.filter(is_fraud | is_invalid)
-                .withColumn("Reject_Reason", F.when(is_fraud, "FRAUD").otherwise("INVALID")))
+    rejected = (batch.filter(is_rejected)
+                .withColumn("Reject_Reason", F.when(is_fraud, "FRAUD")
+                            .when(is_error, "ERROR").otherwise("INVALID")))
 
     usd_vnd, rate_date, rate_source = rate if rate else (None, None, "MISSING")
-    valid = (batch.filter(~(is_fraud | is_invalid))
+    valid = (batch.filter(~is_rejected)
              .withColumn("Exchange_Rate", F.lit(usd_vnd).cast("double"))
              .withColumn("Amount_VND", F.round(F.col("Amount_USD") * F.col("Exchange_Rate"), 0))
              .withColumn("Rate_Date", F.lit(rate_date).cast("string"))
