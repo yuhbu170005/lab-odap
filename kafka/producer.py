@@ -26,7 +26,7 @@ def env_bool(name: str, default: bool = False) -> bool:
 
 
 CSV_PATH = Path(os.getenv("CSV_PATH", "User0_credit_card_transactions.csv"))
-BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
 TOPIC = os.getenv("KAFKA_TOPIC", "credit-card-transactions")
 MIN_DELAY_SECONDS = env_float("MIN_DELAY_SECONDS", 1.0)
 MAX_DELAY_SECONDS = env_float("MAX_DELAY_SECONDS", 5.0)
@@ -86,7 +86,7 @@ def send_rows(producer: KafkaProducer) -> int:
 
 
 producer = KafkaProducer(
-    bootstrap_servers=BOOTSTRAP_SERVERS,
+    bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
     value_serializer=lambda value: json.dumps(
         value,
         ensure_ascii=False,
