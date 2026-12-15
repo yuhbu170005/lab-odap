@@ -1,144 +1,130 @@
-# lab-odap
+# lab-odap — Credit Card Real-time & Batch Data Pipeline
 
-Pipeline xử lý giao dịch thẻ tín dụng theo thời gian thực:
-Kafka → PySpark Structured Streaming → HDFS (→ Power BI, Airflow: chưa làm).
+Pipeline thu thập, xử lý giao dịch thẻ tín dụng theo thời gian thực và tổng hợp báo cáo định kỳ:
+**CSV → Kafka → PySpark Structured Streaming → HDFS → Airflow → Power BI**.
 
-```
-CSV -> kafka/producer.py -> Kafka -> spark_jobs/streaming_job.py -+-> HDFS /credit_card/transactions/  (hợp lệ, có VND)
-                                            ^                     +-> HDFS /credit_card/rejected/      (FRAUD / ERROR / INVALID)
-                                            | tỷ giá mới nhất
-Vietcombank (API, lỗi thì Web Scraping) -> spark_jobs/fetch_exchange_rate.py -> HDFS /credit_card/exchange_rate/
-HDFS transactions -> spark_jobs/daily_report.py -> HDFS /credit_card/reports/merchant_{daily,monthly,yearly}/
-```
+```text
+CSV -> producer.py -> Kafka -> streaming_job.py
+                                 |-- /credit_card/transactions/ (hợp lệ, có VND)
+                                 +-- /credit_card/rejected/     (FRAUD / ERROR / INVALID)
 
-## 1. Cài đặt (làm 1 lần)
-
-### 1.1 Phần mềm cần có
-
-| Phần mềm                   | Ghi chú                                           |
-| -------------------------- | ------------------------------------------------- |
-| Python 3.10+               | Nhóm đang dùng 3.13                               |
-| Java 17                    | Bắt buộc cho PySpark 4. Kiểm tra: `java -version` |
-| Docker                     | Dùng để chạy Kafka và Hadoop (HDFS)               |
-| winutils.exe (chỉ Windows) | Xem mục 1.3                                       |
-
-### 1.2 Kafka và Hadoop (HDFS) bằng Docker
-
-Mỗi người tự cài Kafka và Hadoop bằng Docker (image / docker-compose nào cũng được).
-Code chỉ cần:
-
-- **Kafka** mở cổng `localhost:9092`.
-- **HDFS** namenode mở cổng `9000` (`hdfs://localhost:9000`), datanode truy cập được từ máy host.
-
-Nếu cấu hình khác mặc định thì đổi bằng biến môi trường (mục 4).
-
-> Lưu ý: nếu Spark báo lỗi khi ghi file lên HDFS (không kết nối được datanode) thì
-> datanode cần có hostname cố định, và file `hosts` của máy phải trỏ hostname đó về
-> `127.0.0.1` (Windows: `C:\Windows\System32\drivers\etc\hosts`).
-
-### 1.3 winutils (chỉ Windows)
-
-Spark trên Windows cần `winutils.exe`, thiếu sẽ báo lỗi
-`HADOOP_HOME and hadoop.home.dir are unset`.
-
-1. Tạo thư mục `C:\hadoop\bin`, bỏ `winutils.exe` vào (tải từ repo
-   https://github.com/cdarlint/winutils, thư mục `hadoop-3.3.6/bin`).
-2. Mở **Edit environment variables for your account**, ở mục **User variables**:
-   - Tạo biến `HADOOP_HOME` = `C:\hadoop` (không có `\bin`).
-   - Sửa biến `Path`, thêm dòng `C:\hadoop\bin`.
-3. Đóng hết VS Code / terminal rồi mở lại. Kiểm tra:
-   ```powershell
-   echo $env:HADOOP_HOME   # C:\hadoop
-   where.exe winutils      # C:\hadoop\bin\winutils.exe
-   ```
-
-`hadoop.dll` không bắt buộc (job ghi ra HDFS, không ghi ổ đĩa Windows).
-
-### 1.4 Môi trường Python
-
-```powershell
-python -m venv venv
-.\venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+Vietcombank -> fetch_exchange_rate.py -> /credit_card/exchange_rate/
+transactions -> daily_report.py -> /credit_card/reports/merchant_{daily,monthly,yearly}/
+                                     |
+        Power BI <-- WebHDFS (9870) + Nginx Proxy (9864)
 ```
 
-### 1.5 Tạo topic Kafka
 
-```powershell
-docker exec <ten_container_kafka> /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic credit-card-transactions --partitions 1 --replication-factor 1
+---
+
+## 1. Cài đặt & Khởi động (làm 1 lần)
+
+Toàn bộ cụm dịch vụ (`kafka`, `namenode`, `datanode`, `datanode-proxy`, `airflow`) đã được cấu hình sẵn trong `docker-compose.yml` với hostname cố định. Các thành viên **không cần** cài tay Java, Hadoop/`winutils.exe`, Python `venv` trên máy host hay sửa file `hosts` của Windows.
+
+- **Phần mềm cần có:** **Docker Desktop** (đã bật WSL2/Ubuntu) và **Power BI Desktop**.
+- **Khởi động hệ thống:** Mở terminal tại thư mục dự án và chạy:
+
+```bash
+docker compose up -d
 ```
 
-(Đường dẫn `kafka-topics.sh` tùy image; nếu Kafka tự tạo topic thì bỏ qua bước này.)
+*(Đợi khoảng **20–30 giây** để HDFS NameNode thoát chế độ SafeMode và Airflow khởi động xong).*
 
-## 2. Chạy
+---
 
-Mỗi terminal đều kích hoạt venv trước: `.\venv\Scripts\Activate.ps1`.
+## 2. Hướng dẫn chạy Pipeline từ đầu
 
-```powershell
-python spark_jobs\fetch_exchange_rate.py   # 1. lấy tỷ giá -> HDFS (chạy trước, mỗi ngày 1 lần)
-python spark_jobs\streaming_job.py         # 2. terminal 1, chạy liên tục (lần đầu tải Kafka connector từ Maven)
-python kafka\producer.py                   # 3. terminal 2, gửi từng dòng CSV, delay 1-5s
-python spark_jobs\daily_report.py          # 4. thống kê theo merchant, khi đã có dữ liệu
-```
+### Bước 1: Lấy tỷ giá USD/VND qua Airflow
+1. Truy cập Airflow UI tại [http://localhost:8080](http://localhost:8080) (tài khoản mặc định: `admin` / `admin`).
+2. Bật công tắc (Unpause) ở dòng **`credit_card_daily_pipeline`** và bấm nút **Trigger DAG (`▶`)** để chạy task `fetch_exchange_rate` lưu tỷ giá vào HDFS (`/credit_card/exchange_rate`).
 
-- Khi producer gửi xong, streaming **đứng chờ message mới** (không in thêm batch). Đây là bình thường.
-  Dừng bằng `Ctrl+C`. Chạy lại sẽ đọc tiếp từ chỗ cũ nhờ checkpoint.
-- Test nhanh: tạo file CSV nhỏ (giữ dòng header) và bỏ delay:
-  ```powershell
-  $env:CSV_PATH="test_small.csv"; $env:MIN_DELAY_SECONDS="0"; $env:MAX_DELAY_SECONDS="0"
-  python kafka\producer.py
+### Bước 2: Chạy Spark Streaming và Kafka Producer
+- **Terminal 1** — Bật Spark Streaming và **đợi khoảng 15–20 giây** cho Spark khởi động xong:
+  ```bash
+  docker exec -it airflow bash -c "cd /opt/airflow/project && python spark_jobs/streaming_job.py"
+  ```
+- **Terminal 2** — Giữ nguyên Terminal 1 đang chạy, mở terminal thứ 2 để đẩy giao dịch từ CSV vào Kafka (delay 1–5s/dòng):
+  ```bash
+  docker exec -it airflow bash -c "cd /opt/airflow/project && python kafka/producer.py"
+  ```
+- Chờ khoảng **15–30 giây** để nạp dữ liệu mẫu rồi nhấn `Ctrl + C` ở cả 2 terminal để dừng. *(Lần chạy sau Spark sẽ đọc tiếp từ vị trí cũ nhờ checkpoint trên HDFS).*
+- **Chạy nhanh không delay (tùy chọn):**
+  ```bash
+  docker exec -it -e MIN_DELAY_SECONDS=0 -e MAX_DELAY_SECONDS=0 airflow bash -c "cd /opt/airflow/project && python kafka/producer.py"
   ```
 
-## 3. Kiểm tra kết quả
+### Bước 3: Tổng hợp báo cáo Merchant trên Airflow
+1. Quay lại [http://localhost:8080](http://localhost:8080), bấm vào tên DAG **`credit_card_daily_pipeline`**.
+2. Bấm chọn ô task **`run_daily_report`** → bấm **Clear task** ở góc trên bên phải để Spark tính toán lại 3 bảng `merchant_daily`, `merchant_monthly` và `merchant_yearly`.
 
-```powershell
-docker exec <ten_container_namenode> hdfs dfs -ls -R /credit_card
-docker exec <ten_container_namenode> hdfs dfs -cat "/credit_card/rejected/*.csv"
+### Bước 4: Xem Dashboard trên Power BI Desktop
+1. Mở file `.pbix` trong thư mục dự án bằng **Power BI Desktop**.
+2. Bấm nút **Refresh** trên tab **Home** để tải số liệu mới nhất từ HDFS.
+   *(Nếu Power BI hỏi xác thực cho `http://localhost:9870` hoặc `http://localhost:9864`, chọn **Anonymous** → **Connect**).*
+
+---
+
+## 3. Kịch bản Demo lúc thuyết trình
+
+- **Cách 1 — Xem nhanh Dashboard có sẵn:** Mở trực tiếp file `.pbix` bằng Power BI Desktop (đã lưu sẵn ~310 giao dịch mẫu, đủ số liệu cho cả 3 trang *Overview*, *Fraud & Anomaly Detection* và *Merchant Summary* mà không cần bật Docker).
+- **Cách 2 — Demo Real-time trực tiếp (20 giây):**
+  1. Mở sẵn file `.pbix` và ghi nhớ con số **Total Transactions**.
+  2. Chạy song song 2 lệnh ở **Bước 2** (`streaming_job.py` chạy trước ~15s, sau đó bật `producer.py` thêm ~15s rồi bấm `Ctrl + C`).
+  3. Bấm **Refresh** trên Power BI để quan sát số lượng giao dịch và các biểu đồ tự động tăng lên.
+- **Cách 3 — Demo Batch Orchestration trên Airflow:**
+  1. Vào [http://localhost:8080](http://localhost:8080) → mở DAG `credit_card_daily_pipeline`.
+  2. Bấm chọn ô **`run_daily_report`** → bấm **Clear task**, chờ ô chuyển sang màu xanh lá (`success`).
+  3. Bấm **Refresh** trên Power BI để cập nhật 3 bảng tổng hợp doanh thu Merchant.
+
+---
+
+## 4. Kiểm tra dữ liệu & Reset để chạy lại từ đầu
+
+### Kiểm tra file trên HDFS
+```bash
+docker exec namenode hdfs dfs -ls -R /credit_card
+docker exec namenode bash -c 'hdfs dfs -cat /credit_card/transactions/part-*.csv 2>/dev/null | head -n 5'
+docker exec namenode bash -c 'hdfs dfs -cat /credit_card/rejected/part-*.csv 2>/dev/null | head -n 5'
 ```
 
-Cột `Reject_Reason` trong `rejected/`:
+Ý nghĩa cột `Reject_Reason` trong `/credit_card/rejected/`:
 
-| Giá trị   | Khi nào                                                                                            |
-| --------- | -------------------------------------------------------------------------------------------------- |
-| `FRAUD`   | `Is Fraud? = Yes`                                                                                  |
-| `ERROR`   | Cột `Errors?` có giá trị (Insufficient Balance, Bad PIN, ...)                                      |
-| `INVALID` | Ngày/giờ/số tiền sai định dạng, hoặc trống `User`, `Card`, `Merchant Name`, `Merchant City`, `MCC` |
+| Giá trị | Điều kiện phân loại |
+| :--- | :--- |
+| `FRAUD` | Cột `Is Fraud? = Yes` |
+| `ERROR` | Cột `Errors?` có giá trị (`Insufficient Balance`, `Bad PIN`, ...) |
+| `INVALID` | Ngày/giờ/số tiền sai định dạng, hoặc trống `User`, `Card`, `Merchant Name`, `Merchant City`, `MCC` *(giao dịch `ONLINE` được phép trống `Merchant State` / `Zip`)* |
 
-`Merchant State` / `Zip` được phép trống (giao dịch ONLINE).
+### Xóa dữ liệu cũ để test lại từ đầu
+Dừng Streaming (`Ctrl + C`) trước, sau đó chạy các lệnh dưới đây để xóa topic Kafka và dữ liệu đầu ra trên HDFS (**giữ lại `/credit_card/exchange_rate`**):
 
-### Làm sạch để test lại từ đầu
-
-Kafka giữ lại mọi message đã gửi. Mỗi lần chạy producer là gửi lại các dòng đó,
-nên nếu chỉ xóa checkpoint thì streaming sẽ đọc lại **tất cả** message cũ, gây trùng dữ liệu.
-Muốn test lại sạch thì dừng streaming, rồi xóa cả topic lẫn output:
-
-```powershell
-docker exec <ten_container_kafka> /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --delete --topic credit-card-transactions
-docker exec <ten_container_kafka> /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic credit-card-transactions --partitions 1 --replication-factor 1
-docker exec <ten_container_namenode> hdfs dfs -rm -r -f /credit_card/_checkpoints/streaming_job /credit_card/transactions /credit_card/rejected /credit_card/reports
+```bash
+docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --delete --topic credit-card-transactions
+docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic credit-card-transactions --partitions 1 --replication-factor 1
+docker exec namenode hdfs dfs -rm -r -f /credit_card/_checkpoints /credit_card/transactions /credit_card/rejected /credit_card/reports
 ```
 
-(Giữ lại `/credit_card/exchange_rate`.) Sau đó chạy lại streaming, rồi producer **1 lần**.
+---
 
-## 4. Biến môi trường (tùy chọn)
+## 5. Biến môi trường & Lỗi thường gặp
 
-| Biến                                      | Mặc định                             | Dùng ở                                    |
-| ----------------------------------------- | ------------------------------------ | ----------------------------------------- |
-| `KAFKA_BOOTSTRAP_SERVERS`                 | `localhost:9092`                     | producer, streaming                       |
-| `KAFKA_TOPIC`                             | `credit-card-transactions`           | producer, streaming                       |
-| `HDFS_URL`                                | `hdfs://localhost:9000`              | các Spark job                             |
-| `CSV_PATH`                                | `User0_credit_card_transactions.csv` | producer                                  |
-| `MIN_DELAY_SECONDS` / `MAX_DELAY_SECONDS` | `1` / `5`                            | producer                                  |
-| `LOOP`                                    | `false`                              | producer (`true` = gửi lại file liên tục) |
+### Biến môi trường (tùy chọn)
 
-Ví dụ: `$env:HDFS_URL="hdfs://localhost:8020"; python spark_jobs\streaming_job.py`
+| Biến | Mặc định (trong Docker) | Dùng ở |
+| :--- | :--- | :--- |
+| `KAFKA_BOOTSTRAP_SERVERS` | `kafka:9092` | `producer.py`, `streaming_job.py` |
+| `KAFKA_TOPIC` | `credit-card-transactions` | `producer.py`, `streaming_job.py` |
+| `HDFS_URL` | `hdfs://namenode:9000` | Toàn bộ Spark jobs |
+| `CSV_PATH` | `User0_credit_card_transactions.csv` | `producer.py` |
+| `MIN_DELAY_SECONDS` / `MAX_DELAY_SECONDS` | `1` / `5` | `producer.py` |
+| `LOOP` | `false` | `producer.py` (`true` = lặp lại file liên tục) |
 
-## 5. Lỗi thường gặp
+### Xử lý lỗi thường gặp
 
-| Lỗi                                         | Cách xử lý                                                        |
-| ------------------------------------------- | ----------------------------------------------------------------- |
-| `HADOOP_HOME and hadoop.home.dir are unset` | Cài winutils (mục 1.3), mở lại terminal                           |
-| `Python worker failed to connect`           | Chạy bằng python trong venv (đã kích hoạt venv chưa)              |
-| Ghi HDFS bị lỗi kết nối datanode            | Xem lưu ý mục 1.2 (hostname datanode + file `hosts`)              |
-| `[WARN] Chưa có tỷ giá ...`                 | Chạy `fetch_exchange_rate.py` trước; khi đó `Amount_VND` sẽ trống |
-| Kết quả bị trùng dòng                       | Producer đã chạy nhiều lần; làm sạch theo mục 3                   |
+| Lỗi | Cách xử lý nhanh |
+| :--- | :--- |
+| Spark không nhận được dữ liệu từ Kafka | Phải bật `streaming_job.py` trước ~15s rồi mới chạy `producer.py` |
+| `[WARN] Chưa có tỷ giá...` (`Amount_VND` trống) | Chạy DAG `credit_card_daily_pipeline` trên Airflow trước để tạo `/credit_card/exchange_rate` |
+| Bảng Merchant trên Power BI không tăng số | Vào Airflow bấm **Clear task** ở ô `run_daily_report` trước khi bấm **Refresh** trên Power BI |
+| `UnresolvedAddressException` / `400 Bad Request` | Chạy `docker compose ps` kiểm tra `datanode-proxy` đang chạy; chọn quyền **Anonymous** trên Power BI |
+| Dữ liệu bị trùng dòng | Producer chạy nhiều lần sau khi xóa checkpoint; làm sạch theo mục 4 |
