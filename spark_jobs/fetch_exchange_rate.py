@@ -1,32 +1,48 @@
-"""Lấy tỷ giá USD/VND từ Vietcombank (API -> fallback Web Scraping) và append vào HDFS.
+"""Lấy tỷ giá USD/VND từ Vietcombank (API -> fallback Web Scraping) và lưu vào PostgreSQL.
 
-Chạy 1 lần/ngày (thủ công hoặc qua Airflow). Nếu fail, streaming vẫn dùng tỷ giá gần nhất trên HDFS.
+Chạy định kỳ qua Airflow hoặc chạy tay. Nếu lỗi, streaming vẫn dùng tỷ giá gần nhất đang có.
 """
+import importlib.util
 import sys
-from datetime import date, datetime
+from datetime import datetime
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "kafka"))  # tái sử dụng kafka/exchange_rate.py
+from exchange_rate_db import VN_TZ, save_exchange_rate
 
-from exchange_rate import VietcombankExchangeRate  # noqa: E402
-from common import RATE_PATH, build_spark  # noqa: E402
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_exchange_rate_module():
+    """Nạp trực tiếp kafka/exchange_rate.py theo đường dẫn file để tránh trùng tên gói kafka-python."""
+    module_path = ROOT / "kafka" / "exchange_rate.py"
+    spec = importlib.util.spec_from_file_location("vietcombank_exchange_rate", module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load module from {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def main() -> None:
-    # Gọi web TRƯỚC khi khởi động Spark: nếu Vietcombank lỗi thì fail nhanh, không tốn thời gian start JVM
-    rate, source, published_at = VietcombankExchangeRate().get_usd_vnd(force_refresh=True)
+    exchange_rate_mod = _load_exchange_rate_module()
+    rate, source, published_at = exchange_rate_mod.VietcombankExchangeRate().get_usd_vnd(
+        force_refresh=True
+    )
     print(f"USD/VND = {rate} (source={source}, published={published_at})")
 
-    spark = build_spark("fetch-exchange-rate")
-    df = spark.createDataFrame(
-        [(date.today().isoformat(), float(rate), source, published_at,
-          datetime.now().isoformat(timespec="seconds"))],
-        "rate_date string, usd_vnd double, source string, published_at string, fetched_at string",
+    now_vn = datetime.now(VN_TZ)
+    fetched_at = save_exchange_rate(
+        usd_vnd=rate,
+        rate_date=now_vn.date(),
+        source=source,
+        published_at=published_at,
+        fetched_at=now_vn,
     )
-    df.coalesce(1).write.mode("append").option("header", True).csv(RATE_PATH)
-    print(f"Saved to {RATE_PATH}")
-    spark.stop()
+    print(
+        "Saved to PostgreSQL table credit_card.exchange_rate "
+        f"(fetched_at={fetched_at.isoformat(timespec='seconds')})"
+    )
 
 
 if __name__ == "__main__":
