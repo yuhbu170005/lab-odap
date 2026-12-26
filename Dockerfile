@@ -10,3 +10,4 @@ ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
 
 USER airflow
 RUN pip install --no-cache-dir pyspark==4.3.0 requests beautifulsoup4 kafka-python
+RUN pip install --no-cache-dir psycopg2-binary==2.9.10
