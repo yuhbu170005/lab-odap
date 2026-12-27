@@ -47,7 +47,9 @@ docker compose up -d
   ```bash
   docker exec -it airflow bash -c "cd /opt/airflow/project && python kafka/producer.py"
   ```
-- Chờ khoảng **15–30 giây** để nạp dữ liệu mẫu rồi nhấn `Ctrl + C` ở cả 2 terminal để dừng. *(Lần chạy sau Spark sẽ đọc tiếp từ vị trí cũ nhờ checkpoint trên HDFS).*
+- Producer thêm `transaction_id` SHA-256 ổn định từ nội dung mỗi dòng và dùng `User-Card` làm Kafka key. Sau khi Kafka xác nhận một dòng, Producer lưu tiến độ vào `User0_credit_card_transactions.csv.producer-state.json`.
+- Nếu dừng Producer bằng `Ctrl + C`, lần chạy sau tiếp tục từ dòng kế tiếp chưa gửi. Khi đã gửi hết file, chạy lại sẽ không gửi lại dữ liệu; muốn phát lại, cần xóa checkpoint Producer và reset topic/output theo mục 4.
+- Khi đã nạp đủ dữ liệu, nhấn `Ctrl + C` ở cả 2 terminal để dừng. Spark tiếp tục từ checkpoint trên HDFS khi được khởi động lại.
 - **Chạy nhanh không delay (tùy chọn):**
   ```bash
   docker exec -it -e MIN_DELAY_SECONDS=0 -e MAX_DELAY_SECONDS=0 airflow bash -c "cd /opt/airflow/project && python kafka/producer.py"
@@ -102,6 +104,7 @@ Dừng Streaming (`Ctrl + C`) trước, sau đó chạy các lệnh dưới đâ
 docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --delete --topic credit-card-transactions
 docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic credit-card-transactions --partitions 1 --replication-factor 1
 docker exec namenode hdfs dfs -rm -r -f /credit_card/_checkpoints /credit_card/transactions /credit_card/rejected /credit_card/reports
+docker exec airflow rm -f /opt/airflow/project/User0_credit_card_transactions.csv.producer-state.json
 ```
 
 ---
@@ -116,6 +119,7 @@ docker exec namenode hdfs dfs -rm -r -f /credit_card/_checkpoints /credit_card/t
 | `KAFKA_TOPIC` | `credit-card-transactions` | `producer.py`, `streaming_job.py` |
 | `HDFS_URL` | `hdfs://namenode:9000` | Toàn bộ Spark jobs |
 | `CSV_PATH` | `User0_credit_card_transactions.csv` | `producer.py` |
+| `PRODUCER_STATE_PATH` | `<CSV_PATH>.producer-state.json` | `producer.py` checkpoint vị trí gửi |
 | `MIN_DELAY_SECONDS` / `MAX_DELAY_SECONDS` | `1` / `5` | `producer.py` |
 | `LOOP` | `false` | `producer.py` (`true` = lặp lại file liên tục) |
 
