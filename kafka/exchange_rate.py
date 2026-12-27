@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from xml.etree import ElementTree
@@ -96,6 +97,8 @@ class VietcombankExchangeRate:
             rate, source, published_at = fetch_vietcombank_api("USD")
         except Exception as error:
             api_error = error
+            print(f"[WARN] Vietcombank API failed, falling back to web scraping: {error}",
+                  file=sys.stderr)
             try:
                 rate, source, published_at = fetch_vietcombank_scraping("USD")
             except Exception as scraping_error:

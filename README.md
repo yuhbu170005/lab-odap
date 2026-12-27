@@ -4,11 +4,15 @@ Pipeline thu thập, xử lý giao dịch thẻ tín dụng theo thời gian th�
 **CSV → Kafka → PySpark Structured Streaming → HDFS → Airflow → Power BI**.
 
 ```text
-CSV -> producer.py -> Kafka -> streaming_job.py
-                                 |-- /credit_card/transactions/ (hợp lệ, có VND)
-                                 +-- /credit_card/rejected/     (FRAUD / ERROR / INVALID)
+CSV -> producer.py -> Kafka
+                        |  streaming_job.py (query 1: lưu nguyên trạng)
+                        v
+                 /credit_card/bronze/ (Parquet, dữ liệu thô 100%)
+                        |  streaming_job.py (query 2: lọc trùng, tách lỗi, đổi VND)
+                        |-- /credit_card/transactions/ (hợp lệ, có VND)
+                        +-- /credit_card/rejected/     (FRAUD / ERROR / INVALID, kèm giá trị gốc)
 
-Vietcombank -> fetch_exchange_rate.py -> /credit_card/exchange_rate/
+Vietcombank -> fetch_exchange_rate.py -> PostgreSQL (bảng exchange_rate) -> streaming_job.py
 transactions -> daily_report.py -> /credit_card/reports/merchant_{daily,monthly,yearly}/
                                      |
         Power BI <-- WebHDFS (9870) + Nginx Proxy (9864)
@@ -36,7 +40,11 @@ docker compose up -d
 
 ### Bước 1: Lấy tỷ giá USD/VND qua Airflow
 1. Truy cập Airflow UI tại [http://localhost:8080](http://localhost:8080) (tài khoản mặc định: `admin` / `admin`).
-2. Bật công tắc (Unpause) ở dòng **`credit_card_daily_pipeline`** và bấm nút **Trigger DAG (`▶`)** để chạy task `fetch_exchange_rate` lưu tỷ giá vào HDFS (`/credit_card/exchange_rate`).
+2. Bật công tắc (Unpause) ở dòng **`credit_card_daily_pipeline`** và bấm nút **Trigger DAG (`▶`)** để chạy task `fetch_exchange_rate` lưu tỷ giá vào PostgreSQL (bảng `exchange_rate`). Chưa có tỷ giá thì `streaming_job.py` sẽ báo lỗi và dừng ngay.
+3. Ở lần chạy đầu, tạo topic Kafka (Spark không khởi động được nếu topic chưa tồn tại):
+   ```bash
+   docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic credit-card-transactions --partitions 1 --replication-factor 1
+   ```
 
 ### Bước 2: Chạy Spark Streaming và Kafka Producer
 - **Terminal 1** — Bật Spark Streaming và **đợi khoảng 15–20 giây** cho Spark khởi động xong:
@@ -49,7 +57,7 @@ docker compose up -d
   ```
 - Producer thêm `transaction_id` SHA-256 ổn định từ nội dung mỗi dòng và dùng `User-Card` làm Kafka key. Sau khi Kafka xác nhận một dòng, Producer lưu tiến độ vào `User0_credit_card_transactions.csv.producer-state.json`.
 - Nếu dừng Producer bằng `Ctrl + C`, lần chạy sau tiếp tục từ dòng kế tiếp chưa gửi. Khi đã gửi hết file, chạy lại sẽ không gửi lại dữ liệu; muốn phát lại, cần xóa checkpoint Producer và reset topic/output theo mục 4.
-- Khi đã nạp đủ dữ liệu, nhấn `Ctrl + C` ở cả 2 terminal để dừng. Spark tiếp tục từ checkpoint trên HDFS khi được khởi động lại.
+- Khi đã nạp đủ dữ liệu, nhấn `Ctrl + C` ở cả 2 terminal để dừng. Spark tiếp tục từ checkpoint trên HDFS khi được khởi động lại; batch bị chạy lại không ghi trùng vì Silver lọc theo `transaction_id`.
 - **Chạy nhanh không delay (tùy chọn):**
   ```bash
   docker exec -it -e MIN_DELAY_SECONDS=0 -e MAX_DELAY_SECONDS=0 airflow bash -c "cd /opt/airflow/project && python kafka/producer.py"
@@ -97,13 +105,24 @@ docker exec namenode bash -c 'hdfs dfs -cat /credit_card/rejected/part-*.csv 2>/
 | `ERROR` | Cột `Errors?` có giá trị (`Insufficient Balance`, `Bad PIN`, ...) |
 | `INVALID` | Ngày/giờ/số tiền sai định dạng, hoặc trống `User`, `Card`, `Merchant Name`, `Merchant City`, `MCC` *(giao dịch `ONLINE` được phép trống `Merchant State` / `Zip`)* |
 
+Các cột được thêm ở cuối bảng Silver:
+
+| Cột | Bảng | Ý nghĩa |
+| :--- | :--- | :--- |
+| `transaction_id` | cả hai | ID do producer tạo; message thiếu ID hoặc JSON hỏng thì lấy SHA-256 của chuỗi gốc |
+| `Zip` | cả hai | Mã bưu chính gốc |
+| `Transaction_Type` | cả hai | `RETURN` nếu số tiền < 0, ngược lại `PURCHASE`; trống nếu không đọc được số tiền |
+| `Raw_Value` | `rejected/` | Chuỗi JSON gốc từ Kafka, ký tự xuống dòng được đổi thành `\n` |
+
+Báo cáo merchant có thêm `Gross_*`, `Return_*`, `Net_*` (VND, USD), `Purchase_Count`, `Return_Count`. `Total_*` bằng `Net_*`, giữ lại cho dashboard cũ.
+
 ### Xóa dữ liệu cũ để test lại từ đầu
-Dừng Streaming (`Ctrl + C`) trước, sau đó chạy các lệnh dưới đây để xóa topic Kafka và dữ liệu đầu ra trên HDFS (**giữ lại `/credit_card/exchange_rate`**):
+Dừng Streaming (`Ctrl + C`) trước, sau đó chạy các lệnh dưới đây để xóa topic Kafka và dữ liệu đầu ra trên HDFS (tỷ giá nằm trong PostgreSQL nên không bị ảnh hưởng). **Luôn xóa `bronze` cùng lúc với `_checkpoints`**: nếu chỉ xóa checkpoint, Spark có thể bỏ sót dữ liệu mới ở Bronze.
 
 ```bash
 docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --delete --topic credit-card-transactions
 docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic credit-card-transactions --partitions 1 --replication-factor 1
-docker exec namenode hdfs dfs -rm -r -f /credit_card/_checkpoints /credit_card/transactions /credit_card/rejected /credit_card/reports
+docker exec namenode hdfs dfs -rm -r -f /credit_card/_checkpoints /credit_card/bronze /credit_card/transactions /credit_card/rejected /credit_card/reports
 docker exec airflow rm -f /opt/airflow/project/User0_credit_card_transactions.csv.producer-state.json
 ```
 
@@ -115,8 +134,10 @@ docker exec airflow rm -f /opt/airflow/project/User0_credit_card_transactions.cs
 
 | Biến | Mặc định (trong Docker) | Dùng ở |
 | :--- | :--- | :--- |
-| `KAFKA_BOOTSTRAP_SERVERS` | `kafka:9092` | `producer.py`, `streaming_job.py` |
+| `KAFKA_BOOTSTRAP_SERVERS` | `kafka:29092` | `producer.py`, `streaming_job.py` |
 | `KAFKA_TOPIC` | `credit-card-transactions` | `producer.py`, `streaming_job.py` |
+| `STREAM_TRIGGER_SECONDS` | `5` | `streaming_job.py` (chu kỳ của cả hai query) |
+| `POSTGRES_HOST` / `POSTGRES_PORT` | `postgres` / `5432` | `fetch_exchange_rate.py`, `streaming_job.py` |
 | `HDFS_URL` | `hdfs://namenode:9000` | Toàn bộ Spark jobs |
 | `CSV_PATH` | `User0_credit_card_transactions.csv` | `producer.py` |
 | `PRODUCER_STATE_PATH` | `<CSV_PATH>.producer-state.json` | `producer.py` checkpoint vị trí gửi |
@@ -127,8 +148,11 @@ docker exec airflow rm -f /opt/airflow/project/User0_credit_card_transactions.cs
 
 | Lỗi | Cách xử lý nhanh |
 | :--- | :--- |
-| Spark không nhận được dữ liệu từ Kafka | Phải bật `streaming_job.py` trước ~15s rồi mới chạy `producer.py` |
-| `[WARN] Chưa có tỷ giá...` (`Amount_VND` trống) | Chạy DAG `credit_card_daily_pipeline` trên Airflow trước để tạo `/credit_card/exchange_rate` |
+| Spark không nhận được dữ liệu từ Kafka | Kiểm tra topic đã được tạo (Bước 1) và `streaming_job.py` còn chạy. Thứ tự bật không quan trọng: lần đầu Spark đọc từ message cũ nhất |
+| `[ERROR] Chưa có tỷ giá trong PostgreSQL` | Chạy DAG `credit_card_daily_pipeline`, hoặc `python spark_jobs/fetch_exchange_rate.py` trong container `airflow` |
+| `[WARN] Tỷ giá ... đã cũ` | Job lấy tỷ giá không chạy hơn 1 ngày; kiểm tra log task `fetch_exchange_rate` |
+| `UnknownTopicOrPartitionException` | Topic chưa được tạo, xem Bước 1 |
+| `... chứa dữ liệu cũ không có transaction_id` | Reset dữ liệu theo mục 4 |
 | Bảng Merchant trên Power BI không tăng số | Vào Airflow bấm **Clear task** ở ô `run_daily_report` trước khi bấm **Refresh** trên Power BI |
 | `UnresolvedAddressException` / `400 Bad Request` | Chạy `docker compose ps` kiểm tra `datanode-proxy` đang chạy; chọn quyền **Anonymous** trên Power BI |
-| Dữ liệu bị trùng dòng | Producer chạy nhiều lần sau khi xóa checkpoint; làm sạch theo mục 4 |
+| Dữ liệu bị trùng dòng | Bronze giữ mọi message kể cả bản trùng là đúng thiết kế; Silver không được trùng `transaction_id` |
