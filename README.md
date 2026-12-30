@@ -13,8 +13,10 @@ CSV -> producer.py -> Kafka
                         |-- /credit_card/rejected/process_date=YYYY-MM-DD/     (FRAUD / ERROR / INVALID, kèm giá trị gốc)
                         +-- PostgreSQL (bảng streaming_progress: max Kafka offset đã xử lý)
 
-Vietcombank -> fetch_exchange_rate.py -> PostgreSQL (bảng exchange_rate) -> streaming_job.py
-transactions -> daily_report.py -> /credit_card/reports/merchant_{daily,monthly,yearly}/
+Vietcombank -> Airflow (mỗi giờ) -> PostgreSQL (bảng exchange_rate) -> streaming_job.py
+transactions + rejected -> daily_report.py -> /credit_card/reports/
+                                                merchant_{daily,monthly,yearly}/
+                                                fraud_by_{merchant,city,hour,card}/
                                      |
         Power BI <-- WebHDFS (9870) + Nginx Proxy (9864)
 ```
@@ -24,7 +26,7 @@ transactions -> daily_report.py -> /credit_card/reports/merchant_{daily,monthly,
 
 ## 1. Cài đặt & Khởi động (làm 1 lần)
 
-Toàn bộ cụm dịch vụ (`kafka`, `namenode`, `datanode`, `datanode-proxy`, `airflow`) đã được cấu hình sẵn trong `docker-compose.yml` với hostname cố định. Các thành viên **không cần** cài tay Java, Hadoop/`winutils.exe`, Python `venv` trên máy host hay sửa file `hosts` của Windows.
+Toàn bộ cụm dịch vụ (`kafka`, `namenode`, `datanode`, `datanode-proxy`, `postgres`, `airflow`) đã được cấu hình sẵn trong `docker-compose.yml` với hostname cố định. Các thành viên **không cần** cài tay Java, Hadoop/`winutils.exe`, Python `venv` trên máy host hay sửa file `hosts` của Windows.
 
 - **Phần mềm cần có:** **Docker Desktop** (đã bật WSL2/Ubuntu) và **Power BI Desktop**.
 - **Khởi động hệ thống:** Mở terminal tại thư mục dự án và chạy:
@@ -41,8 +43,9 @@ docker compose up -d
 
 ### Bước 1: Lấy tỷ giá USD/VND qua Airflow
 1. Truy cập Airflow UI tại [http://localhost:8080](http://localhost:8080) (tài khoản mặc định: `admin` / `admin`).
-2. Bật công tắc (Unpause) ở dòng **`credit_card_daily_pipeline`** và bấm nút **Trigger DAG (`▶`)** để chạy task `fetch_exchange_rate` lưu tỷ giá vào PostgreSQL (bảng `exchange_rate`). Chưa có tỷ giá thì `streaming_job.py` sẽ báo lỗi và dừng ngay.
-3. Ở lần chạy đầu, tạo topic Kafka (Spark không khởi động được nếu topic chưa tồn tại):
+2. Bật công tắc (Unpause) ở cả hai DAG. **`credit_card_exchange_rate_hourly`** cập nhật tỷ giá mỗi giờ theo múi giờ `Asia/Ho_Chi_Minh`; lần chạy đầu, bấm **Trigger DAG (`▶`)** để lấy tỷ giá ngay. Tỷ giá được lưu vào PostgreSQL (bảng `exchange_rate`).
+3. **`credit_card_daily_pipeline`** chạy báo cáo độc lập lúc **00:05 giờ Việt Nam**. Lỗi lấy tỷ giá không chặn báo cáo.
+4. Ở lần chạy đầu, tạo topic Kafka (Spark không khởi động được nếu topic chưa tồn tại):
    ```bash
    docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic credit-card-transactions --partitions 1 --replication-factor 1
    ```
@@ -64,9 +67,9 @@ docker compose up -d
   docker exec -it -e MIN_DELAY_SECONDS=0 -e MAX_DELAY_SECONDS=0 airflow bash -c "cd /opt/airflow/project && python kafka/producer.py"
   ```
 
-### Bước 3: Tổng hợp báo cáo Merchant trên Airflow
-1. Quay lại [http://localhost:8080](http://localhost:8080), bấm vào tên DAG **`credit_card_daily_pipeline`**.
-2. Bấm chọn ô task **`run_daily_report`** → bấm **Clear task** ở góc trên bên phải để Spark tính toán lại 3 bảng `merchant_daily`, `merchant_monthly` và `merchant_yearly`.
+### Bước 3: Tổng hợp báo cáo trên Airflow
+1. Quay lại [http://localhost:8080](http://localhost:8080), mở DAG **`credit_card_daily_pipeline`**.
+2. DAG chạy tự động lúc 00:05 giờ Việt Nam. Muốn chạy lại thủ công, bấm **Trigger DAG (`▶`)** để tính lại các bảng Merchant và fraud trên HDFS.
 
 ### Bước 4: Xem Dashboard trên Power BI Desktop
 1. Mở file `.pbix` trong thư mục dự án bằng **Power BI Desktop**.
@@ -84,8 +87,8 @@ docker compose up -d
   3. Bấm **Refresh** trên Power BI để quan sát số lượng giao dịch và các biểu đồ tự động tăng lên.
 - **Cách 3 — Demo Batch Orchestration trên Airflow:**
   1. Vào [http://localhost:8080](http://localhost:8080) → mở DAG `credit_card_daily_pipeline`.
-  2. Bấm chọn ô **`run_daily_report`** → bấm **Clear task**, chờ ô chuyển sang màu xanh lá (`success`).
-  3. Bấm **Refresh** trên Power BI để cập nhật 3 bảng tổng hợp doanh thu Merchant.
+  2. Bấm **Trigger DAG (`▶`)**, chờ task `run_daily_report` chuyển sang màu xanh lá (`success`).
+  3. Bấm **Refresh** trên Power BI để cập nhật các bảng tổng hợp Merchant và fraud.
 
 ---
 
@@ -115,7 +118,18 @@ Các cột được thêm ở cuối bảng Silver:
 | `Transaction_Type` | cả hai | `RETURN` nếu số tiền < 0, ngược lại `PURCHASE`; trống nếu không đọc được số tiền |
 | `Raw_Value` | `rejected/` | Chuỗi JSON gốc từ Kafka, ký tự xuống dòng được đổi thành `\n` |
 
-Báo cáo merchant có thêm `Gross_*`, `Return_*`, `Net_*` (VND, USD), `Purchase_Count`, `Return_Count`. `Total_*` bằng `Net_*`, giữ lại cho dashboard cũ.
+Báo cáo Merchant có `Gross_*`, `Return_*`, `Net_*` (VND, USD), `Purchase_Count`, `Return_Count`. `Total_*` bằng `Net_*`, giữ lại cho dashboard cũ.
+
+Các báo cáo fraud được ghi tại `/credit_card/reports/fraud_by_{merchant,city,hour,card}/`. Mỗi bảng có `Total_Transactions`, `Fraud_Count`, `Fraud_Rate`; mẫu số là tổng số dòng trong cả `transactions/` và `rejected/`. Theo thẻ, khóa nhóm là cả `User` và `Card`. Fraud được xác định bằng `Reject_Reason = FRAUD`.
+
+Báo cáo được ghi vào thư mục staging trên HDFS trước. Chỉ sau khi Spark ghi xong, thư mục báo cáo cũ mới được thay thế; nếu bước ghi staging thất bại, báo cáo cũ được giữ lại. Task báo cáo cũng fail rõ ràng nếu chưa có dữ liệu `transactions/`.
+
+### Chạy test
+
+Trong container Airflow:
+```bash
+docker exec airflow bash -c "cd /opt/airflow/project/spark_jobs && python -m unittest discover -s tests -v"
+```
 
 ### Xóa dữ liệu cũ để test lại từ đầu
 Dừng Streaming (`Ctrl + C`) trước, sau đó chạy các lệnh dưới đây để xóa topic Kafka và dữ liệu đầu ra trên HDFS (tỷ giá nằm trong PostgreSQL nên không bị ảnh hưởng). **Luôn xóa `bronze` cùng lúc với `_checkpoints`**: nếu chỉ xóa checkpoint, Spark có thể bỏ sót dữ liệu mới ở Bronze.
@@ -150,10 +164,10 @@ docker exec airflow rm -f /opt/airflow/project/User0_credit_card_transactions.cs
 | Lỗi | Cách xử lý nhanh |
 | :--- | :--- |
 | Spark không nhận được dữ liệu từ Kafka | Kiểm tra topic đã được tạo (Bước 1) và `streaming_job.py` còn chạy. Thứ tự bật không quan trọng: lần đầu Spark đọc từ message cũ nhất |
-| `[ERROR] Chưa có tỷ giá trong PostgreSQL` | Chạy DAG `credit_card_daily_pipeline`, hoặc `python spark_jobs/fetch_exchange_rate.py` trong container `airflow` |
-| `[WARN] Tỷ giá ... đã cũ` | Job lấy tỷ giá không chạy hơn 1 ngày; kiểm tra log task `fetch_exchange_rate` |
+| `[ERROR] Chưa có tỷ giá trong PostgreSQL` | Chạy DAG `credit_card_exchange_rate_hourly`, hoặc `python spark_jobs/fetch_exchange_rate.py` trong container `airflow` |
+| `[WARN] Tỷ giá ... đã cũ` | Kiểm tra log task `fetch_exchange_rate` trong DAG `credit_card_exchange_rate_hourly` |
 | `UnknownTopicOrPartitionException` | Topic chưa được tạo, xem Bước 1 |
 | `... chứa dữ liệu cũ không có transaction_id` | Reset dữ liệu theo mục 4 |
-| Bảng Merchant trên Power BI không tăng số | Vào Airflow bấm **Clear task** ở ô `run_daily_report` trước khi bấm **Refresh** trên Power BI |
+| Báo cáo Merchant/fraud chưa cập nhật | Mở DAG `credit_card_daily_pipeline`, bấm **Trigger DAG (`▶`)**, rồi refresh Power BI sau khi task thành công |
 | `UnresolvedAddressException` / `400 Bad Request` | Chạy `docker compose ps` kiểm tra `datanode-proxy` đang chạy; chọn quyền **Anonymous** trên Power BI |
 | Dữ liệu bị trùng dòng | Bronze giữ mọi message kể cả bản trùng là đúng thiết kế; Silver không được trùng `transaction_id` |
