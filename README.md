@@ -9,8 +9,9 @@ CSV -> producer.py -> Kafka
                         v
                  /credit_card/bronze/ (Parquet, dữ liệu thô 100%)
                         |  streaming_job.py (query 2: lọc trùng, tách lỗi, đổi VND)
-                        |-- /credit_card/transactions/ (hợp lệ, có VND)
-                        +-- /credit_card/rejected/     (FRAUD / ERROR / INVALID, kèm giá trị gốc)
+                        |-- /credit_card/transactions/process_date=YYYY-MM-DD/ (hợp lệ, có VND)
+                        |-- /credit_card/rejected/process_date=YYYY-MM-DD/     (FRAUD / ERROR / INVALID, kèm giá trị gốc)
+                        +-- PostgreSQL (bảng streaming_progress: max Kafka offset đã xử lý)
 
 Vietcombank -> fetch_exchange_rate.py -> PostgreSQL (bảng exchange_rate) -> streaming_job.py
 transactions -> daily_report.py -> /credit_card/reports/merchant_{daily,monthly,yearly}/
@@ -93,8 +94,8 @@ docker compose up -d
 ### Kiểm tra file trên HDFS
 ```bash
 docker exec namenode hdfs dfs -ls -R /credit_card
-docker exec namenode bash -c 'hdfs dfs -cat /credit_card/transactions/part-*.csv 2>/dev/null | head -n 5'
-docker exec namenode bash -c 'hdfs dfs -cat /credit_card/rejected/part-*.csv 2>/dev/null | head -n 5'
+docker exec namenode bash -c 'hdfs dfs -cat /credit_card/transactions/process_date=*/part-*.csv 2>/dev/null | head -n 5'
+docker exec namenode bash -c 'hdfs dfs -cat /credit_card/rejected/process_date=*/part-*.csv 2>/dev/null | head -n 5'
 ```
 
 Ý nghĩa cột `Reject_Reason` trong `/credit_card/rejected/`:

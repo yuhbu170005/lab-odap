@@ -67,9 +67,22 @@ def hdfs_mkdirs(spark: SparkSession, directory: str) -> None:
     path.getFileSystem(spark._jsc.hadoopConfiguration()).mkdirs(path)
 
 
+PROCESS_DATE_PARTITION_COL = "process_date"
+
+
+def silver_partition_path(base_path: str, process_date: str) -> str:
+    """Đường dẫn thư mục partition Hive-style theo ngày xử lý (YYYY-MM-DD, giờ Việt Nam)."""
+    return f"{base_path}/{PROCESS_DATE_PARTITION_COL}={process_date}"
+
+
 def has_data(spark: SparkSession, directory: str) -> bool:
-    """Bỏ qua _temporary/_SUCCESS: Spark chết ở lần ghi đầu có thể để lại thư mục chưa có dữ liệu."""
-    return hdfs_glob(spark, f"{directory}/[^_.]*")
+    """True nếu có file dữ liệu thực sự (phẳng hoặc trong thư mục partition), bỏ qua _temporary/_SUCCESS."""
+    for pattern in (f"{directory}/[^_.]*", f"{directory}/{PROCESS_DATE_PARTITION_COL}=*/[^_.]*"):
+        path = spark._jvm.org.apache.hadoop.fs.Path(pattern)
+        statuses = path.getFileSystem(spark._jsc.hadoopConfiguration()).globStatus(path)
+        if statuses and any(s.isFile() for s in statuses):
+            return True
+    return False
 
 
 def read_csv(spark: SparkSession, path: str) -> DataFrame:

@@ -1,8 +1,9 @@
 """Spark Structured Streaming: Kafka -> Bronze (dữ liệu thô) -> Silver (lọc trùng, tính VND) trên HDFS.
 
-- Bronze: mọi message, nguyên trạng      -> /credit_card/bronze/        (Parquet)
-- Silver: giao dịch hợp lệ               -> /credit_card/transactions/  (CSV)
-          Fraud / Errors? / lỗi parse    -> /credit_card/rejected/      (CSV, kèm chuỗi JSON gốc)
+- Bronze: mọi message, nguyên trạng      -> /credit_card/bronze/                                   (Parquet)
+- Silver: giao dịch hợp lệ               -> /credit_card/transactions/process_date=YYYY-MM-DD/     (CSV)
+          Fraud / Errors? / lỗi parse    -> /credit_card/rejected/process_date=YYYY-MM-DD/         (CSV, kèm JSON gốc)
+- Tiến độ Silver (max Kafka offset): lưu bảng streaming_progress trên PostgreSQL cho Airflow (E12).
 """
 import sys
 import time
@@ -14,8 +15,9 @@ from pyspark.sql.streaming import StreamingQuery
 
 from common import (BRONZE_CHECKPOINT, BRONZE_PATH, CSV_OPTIONS, KAFKA_BOOTSTRAP_SERVERS, KAFKA_TOPIC,
                     REJECTED_PATH, SILVER_CHECKPOINT, STREAM_TRIGGER_SECONDS, TRANSACTIONS_PATH,
-                    build_spark, has_data, hdfs_glob, hdfs_mkdirs, read_csv)
+                    build_spark, has_data, hdfs_glob, hdfs_mkdirs, read_csv, silver_partition_path)
 from exchange_rate_db import VN_TZ, get_latest_exchange_rate
+from streaming_progress_db import ensure_progress_table, update_streaming_progress
 
 FIELDS = ["User", "Card", "Year", "Month", "Day", "Time", "Amount", "Use Chip",
           "Merchant Name", "Merchant City", "Merchant State", "Zip", "MCC",
@@ -119,6 +121,7 @@ def transform(parsed: DataFrame) -> DataFrame:
         F.when(amount_usd < 0, "RETURN").when(amount_usd >= 0, "PURCHASE").alias("Transaction_Type"),
         # 1 bản ghi = 1 dòng CSV; bản nguyên vẹn từng ký tự nằm ở Bronze
         F.regexp_replace(F.regexp_replace("raw_value", "\r", r"\\r"), "\n", r"\\n").alias("Raw_Value"),
+        F.col("topic"),
         F.col("partition"),
         F.col("offset"),
     )
@@ -169,7 +172,7 @@ def drop_duplicates_in_batch(batch: DataFrame) -> DataFrame:
     """Mỗi transaction_id giữ lại message đến Kafka trước."""
     order = Window.partitionBy("transaction_id").orderBy("partition", "offset")
     return (batch.withColumn("rn", F.row_number().over(order))
-            .filter("rn = 1").drop("rn", "partition", "offset"))
+            .filter("rn = 1").drop("rn", "topic", "partition", "offset"))
 
 
 def start_bronze(spark: SparkSession) -> StreamingQuery:
@@ -205,6 +208,13 @@ def start_silver(spark: SparkSession, rate_cache: RateCache, written_ids: set[st
             n_read = batch.count()
             if n_read == 0:
                 return
+            # Lấy mốc offset lớn nhất của batch trước khi drop các cột metadata Kafka
+            batch_offsets = [
+                (row["topic"], int(row["partition"]), int(row["max_offset"]))
+                for row in (batch.groupBy("topic", "partition")
+                            .agg(F.max("offset").alias("max_offset"))
+                            .collect())
+            ]
             fresh = drop_duplicates_in_batch(batch)
             # E31: ghi PostgreSQL phải lấy dữ liệu TẠI ĐÂY (trước left_anti) với ON CONFLICT DO NOTHING.
             # Nếu lấy sau left_anti, dòng đã kịp vào HDFS trước khi crash sẽ không bao giờ vào PostgreSQL.
@@ -219,16 +229,26 @@ def start_silver(spark: SparkSession, rate_cache: RateCache, written_ids: set[st
             valid, rejected = split_batch(fresh, rate)
             n_valid, n_rejected = valid.count(), rejected.count()
 
+            # Ghi theo thư mục ngày xử lý (giờ Việt Nam) để E11 compact các ngày đã qua
+            process_date = datetime.now(VN_TZ).strftime("%Y-%m-%d")
             # coalesce(1): mỗi batch 1 file, hạn chế file nhỏ; bỏ qua phần rỗng để khỏi sinh file rỗng
             if n_valid:
-                valid.coalesce(1).write.mode("append").options(**CSV_OPTIONS).csv(TRANSACTIONS_PATH)
+                (valid.coalesce(1).write.mode("append").options(**CSV_OPTIONS)
+                 .csv(silver_partition_path(TRANSACTIONS_PATH, process_date)))
             if n_rejected:
-                rejected.coalesce(1).write.mode("append").options(**CSV_OPTIONS).csv(REJECTED_PATH)
-            # Chỉ ghi nhớ sau khi CẢ HAI bảng đã ghi xong. Lỗi trước dòng này làm job dừng,
-            # lần chạy sau nạp lại ID thực có trên HDFS.
+                (rejected.coalesce(1).write.mode("append").options(**CSV_OPTIONS)
+                 .csv(silver_partition_path(REJECTED_PATH, process_date)))
+            # Chỉ ghi nhớ ID và tiến độ offset sau khi CẢ HAI bảng đã ghi xong.
             written_ids.update(batch_ids)
+            try:
+                update_streaming_progress(batch_offsets, batch_id)
+            except psycopg2.Error as error:
+                print(f"[WARN] Không cập nhật được streaming_progress trên PostgreSQL: {error}",
+                      flush=True)
 
-            print(f"[batch {batch_id}] read={n_read} valid={n_valid} rejected={n_rejected} "
+            max_off_str = ",".join(f"p{p}:{o}" for _, p, o in batch_offsets)
+            print(f"[batch {batch_id}] date={process_date} max_offset={max_off_str} "
+                  f"read={n_read} valid={n_valid} rejected={n_rejected} "
                   f"duplicates={n_read - n_valid - n_rejected} rate={rate[0]} "
                   f"time={time.monotonic() - started:.1f}s", flush=True)
         finally:
@@ -249,6 +269,7 @@ def start_silver(spark: SparkSession, rate_cache: RateCache, written_ids: set[st
 def main() -> None:
     rate_cache = RateCache()
     rate_cache.load_or_exit()
+    ensure_progress_table()
 
     spark = build_spark("credit-card-streaming", with_kafka=True)
     try:

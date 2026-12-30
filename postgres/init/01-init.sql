@@ -10,3 +10,12 @@ CREATE TABLE IF NOT EXISTS exchange_rate (
     source       VARCHAR(32) NOT NULL,
     published_at TEXT
 );
+
+CREATE TABLE IF NOT EXISTS streaming_progress (
+    topic           TEXT NOT NULL,
+    kafka_partition INT NOT NULL,
+    max_offset      BIGINT NOT NULL,
+    silver_batch_id BIGINT NOT NULL,
+    updated_at      TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (topic, kafka_partition)
+);
