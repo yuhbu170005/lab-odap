@@ -69,7 +69,24 @@ docker compose up -d
 
 ### Bước 3: Tổng hợp báo cáo trên Airflow
 1. Quay lại [http://localhost:8080](http://localhost:8080), mở DAG **`credit_card_daily_pipeline`**.
-2. DAG chạy tự động lúc 00:05 giờ Việt Nam. Muốn chạy lại thủ công, bấm **Trigger DAG (`▶`)** để tính lại các bảng Merchant và fraud trên HDFS.
+2. DAG chạy tự động lúc 00:05 giờ Việt Nam. Đầu tiên, readiness chụp end-offset Kafka một lần rồi chờ Silver xử lý tới đúng mốc đó (tối đa 30 phút, sensor dùng `reschedule`). Nếu hết thời gian hoặc offset không đạt, DAG fail và không chạy báo cáo.
+3. Job đối soát chỉ xét Bronze tới mốc offset đã chụp, so `transaction_id`, số dòng, số tiền USD và số Amount không parse được với Silver. Đối soát lệch sẽ fail và chặn báo cáo.
+4. Sau khi đối soát thành công, DAG tạo báo cáo Merchant/fraud, rồi compact các partition Silver `process_date` đã qua thành một CSV mỗi bảng/ngày. Không compact ngày hiện tại, Bronze hoặc checkpoint.
+5. Muốn chạy lại thủ công, bấm **Trigger DAG (`▶`)**. Bật Streaming trước; nếu Spark chưa chạy tới mốc Kafka thì readiness sẽ đợi rồi timeout.
+
+Compaction chỉ xử lý thư mục `process_date=YYYY-MM-DD` có từ hai file dữ liệu trở lên; thư mục staging/backup bắt đầu bằng `_`, và job xác minh số dòng, số ID khác nhau cùng thứ tự cột trước khi thay dữ liệu. Dữ liệu Silver cũ nằm trực tiếp ở `transactions/` hoặc `rejected/` (không có partition ngày) được giữ nguyên; muốn chuyển toàn bộ sang layout mới thì cần reset/replay sau khi nhóm đồng ý, không tự xóa dữ liệu cũ.
+
+### Cập nhật ngưỡng phân tích (Admin)
+1. Trong Airflow UI, mở DAG **`update_analysis_config`** và bấm **Trigger DAG (`▶`)**.
+2. Điền `burst_window_minutes` (số nguyên >= 1), `burst_min_transactions` (số nguyên >= 2), và `large_amount_percentile` (số từ 0 đến dưới 1) trong form.
+3. Task ghi nguyên bộ giá trị vào PostgreSQL `app_config`. Giá trị mặc định là `10`, `3`, `0.95`; cập nhật không cần sửa code.
+
+### Cảnh báo Telegram (E14)
+Thêm `TELEGRAM_BOT_TOKEN` và `TELEGRAM_CHAT_ID` vào file `.env` ở thư mục gốc. Không commit file `.env`. DAG task thất bại sẽ gửi tên DAG/task, run ID và link log; nếu thiếu cấu hình hoặc Telegram từ chối yêu cầu, callback báo lỗi trong log Airflow.
+Sau khi cập nhật `.env`, áp dụng lại biến môi trường cho Airflow:
+```bash
+docker compose up -d --force-recreate airflow-webserver airflow-scheduler
+```
 
 ### Bước 4: Xem Dashboard trên Power BI Desktop
 1. Mở file `.pbix` trong thư mục dự án bằng **Power BI Desktop**.
@@ -138,8 +155,11 @@ Dừng Streaming (`Ctrl + C`) trước, sau đó chạy các lệnh dưới đâ
 docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --delete --topic credit-card-transactions
 docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic credit-card-transactions --partitions 1 --replication-factor 1
 docker exec namenode hdfs dfs -rm -r -f /credit_card/_checkpoints /credit_card/bronze /credit_card/transactions /credit_card/rejected /credit_card/reports
+docker exec postgres psql -U odap -d credit_card -c "DROP TABLE IF EXISTS streaming_progress;"
 docker exec airflow rm -f /opt/airflow/project/User0_credit_card_transactions.csv.producer-state.json
 ```
+
+`streaming_progress` phải được xóa cùng checkpoint và topic khi reset toàn bộ; nếu giữ lại, offset cũ có thể khiến readiness tưởng dữ liệu của lần chạy mới đã được xử lý. `streaming_job.py` sẽ tạo lại bảng khi khởi động. Nếu `.env` dùng `POSTGRES_USER` khác `odap`, thay tên user trong lệnh `psql`.
 
 ---
 
@@ -153,6 +173,7 @@ docker exec airflow rm -f /opt/airflow/project/User0_credit_card_transactions.cs
 | `KAFKA_TOPIC` | `credit-card-transactions` | `producer.py`, `streaming_job.py` |
 | `STREAM_TRIGGER_SECONDS` | `5` | `streaming_job.py` (chu kỳ của cả hai query) |
 | `POSTGRES_HOST` / `POSTGRES_PORT` | `postgres` / `5432` | `fetch_exchange_rate.py`, `streaming_job.py` |
+| `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | *(không đặt)* | Airflow callback gửi cảnh báo task thất bại |
 | `HDFS_URL` | `hdfs://namenode:9000` | Toàn bộ Spark jobs |
 | `CSV_PATH` | `User0_credit_card_transactions.csv` | `producer.py` |
 | `PRODUCER_STATE_PATH` | `<CSV_PATH>.producer-state.json` | `producer.py` checkpoint vị trí gửi |
@@ -169,5 +190,7 @@ docker exec airflow rm -f /opt/airflow/project/User0_credit_card_transactions.cs
 | `UnknownTopicOrPartitionException` | Topic chưa được tạo, xem Bước 1 |
 | `... chứa dữ liệu cũ không có transaction_id` | Reset dữ liệu theo mục 4 |
 | Báo cáo Merchant/fraud chưa cập nhật | Mở DAG `credit_card_daily_pipeline`, bấm **Trigger DAG (`▶`)**, rồi refresh Power BI sau khi task thành công |
+| Readiness timeout | Kiểm tra Streaming còn chạy, Kafka topic đúng, và PostgreSQL có dòng `streaming_progress` cho các partition cần thiết |
+| Không nhận được Telegram alert | Kiểm tra `TELEGRAM_BOT_TOKEN`/`TELEGRAM_CHAT_ID` trong `.env`, rồi recreate Airflow webserver và scheduler |
 | `UnresolvedAddressException` / `400 Bad Request` | Chạy `docker compose ps` kiểm tra `datanode-proxy` đang chạy; chọn quyền **Anonymous** trên Power BI |
 | Dữ liệu bị trùng dòng | Bronze giữ mọi message kể cả bản trùng là đúng thiết kế; Silver không được trùng `transaction_id` |

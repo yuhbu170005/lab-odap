@@ -86,5 +86,8 @@ def has_data(spark: SparkSession, directory: str) -> bool:
 
 
 def read_csv(spark: SparkSession, path: str) -> DataFrame:
-    """Đọc CSV do pipeline ghi; mọi cột là chuỗi (không inferSchema để giữ Merchant_Name 19 chữ số)."""
-    return spark.read.options(**CSV_OPTIONS).option("multiLine", True).csv(path)
+    """Read flat and partitioned CSV files without inferring numeric types or partition columns."""
+    return (spark.read.options(**CSV_OPTIONS)
+            .option("multiLine", True)
+            .option("recursiveFileLookup", True)
+            .csv(path))

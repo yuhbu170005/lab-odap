@@ -240,11 +240,8 @@ def start_silver(spark: SparkSession, rate_cache: RateCache, written_ids: set[st
                  .csv(silver_partition_path(REJECTED_PATH, process_date)))
             # Chỉ ghi nhớ ID và tiến độ offset sau khi CẢ HAI bảng đã ghi xong.
             written_ids.update(batch_ids)
-            try:
-                update_streaming_progress(batch_offsets, batch_id)
-            except psycopg2.Error as error:
-                print(f"[WARN] Không cập nhật được streaming_progress trên PostgreSQL: {error}",
-                      flush=True)
+            # Nếu cập nhật progress lỗi, để exception làm batch thất bại để lần chạy lại ghi marker.
+            update_streaming_progress(batch_offsets, batch_id)
 
             max_off_str = ",".join(f"p{p}:{o}" for _, p, o in batch_offsets)
             print(f"[batch {batch_id}] date={process_date} max_offset={max_off_str} "

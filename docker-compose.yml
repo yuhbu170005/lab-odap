@@ -13,6 +13,8 @@ x-airflow-common: &airflow-common
     POSTGRES_USER: ${POSTGRES_USER:-odap}
     POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-odap_secret}
     CREDIT_CARD_DB: ${CREDIT_CARD_DB:-credit_card}
+    TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+    TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-odap}:${POSTGRES_PASSWORD:-odap_secret}@postgres:5432/${AIRFLOW_DB:-airflow}
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
     AIRFLOW__CORE__LOAD_EXAMPLES: "False"

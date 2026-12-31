@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Iterable
+from typing import Iterable, Mapping
 
 from psycopg2 import errors as pg_errors
 
@@ -59,7 +59,7 @@ def update_streaming_progress(
 
 
 def get_streaming_progress(topic: str) -> dict[int, int]:
-    """Trả về {kafka_partition: max_offset} đã xử lý xong ở Silver cho topic; rỗng nếu chưa có dữ liệu."""
+    """Return {partition: inclusive max_offset} committed to Silver for this topic."""
     try:
         with get_connection() as conn:
             with conn.cursor() as cur:
@@ -74,3 +74,18 @@ def get_streaming_progress(topic: str) -> dict[int, int]:
                 return {int(p): int(o) for p, o in cur.fetchall()}
     except pg_errors.UndefinedTable:
         return {}
+
+
+def has_reached_target_offsets(
+    processed_max_offsets: Mapping[int, int],
+    target_end_offsets: Mapping[int, int],
+) -> bool:
+    """Check inclusive processed offsets against Kafka's exclusive end offsets."""
+    for partition, end_offset in target_end_offsets.items():
+        if end_offset < 0:
+            raise ValueError(f"Kafka end offset cannot be negative: {end_offset}")
+        if end_offset == 0:
+            continue
+        if processed_max_offsets.get(partition, -1) < end_offset - 1:
+            return False
+    return True
